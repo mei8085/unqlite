@@ -461,6 +461,7 @@ typedef sxi64 unqlite_int64;
 #define UNQLITE_CONFIG_KV_ENGINE           4  /* ONE ARGUMENT: const char *zKvName */
 #define UNQLITE_CONFIG_DISABLE_AUTO_COMMIT 5  /* NO ARGUMENTS */
 #define UNQLITE_CONFIG_GET_KV_NAME         6  /* ONE ARGUMENT: const char **pzPtr */
+#define UNQLITE_CONFIG_JOURNAL_SIZE_LIMIT  7  /* ONE ARGUMENT: unqlite_int64 nMaxByte */
 /*
  * UnQLite/Jx9 Virtual Machine Configuration Commands.
  *
@@ -3519,6 +3520,7 @@ UNQLITE_PRIVATE void unqliteBitvecDestroy(Bitvec *p);
 UNQLITE_PRIVATE int unqliteInitCursor(unqlite *pDb,unqlite_kv_cursor **ppOut);
 UNQLITE_PRIVATE int unqliteReleaseCursor(unqlite *pDb,unqlite_kv_cursor *pCur);
 UNQLITE_PRIVATE int unqlitePagerSetCachesize(Pager *pPager,int mxPage);
+UNQLITE_PRIVATE int unqlitePagerSetJournalLimit(Pager *pPager,sxi64 nMaxByte);
 UNQLITE_PRIVATE int unqlitePagerClose(Pager *pPager);
 UNQLITE_PRIVATE int unqlitePagerOpen(
   unqlite_vfs *pVfs,       /* The virtual file system to use */
@@ -4258,6 +4260,12 @@ static int unqliteConfigure(unqlite *pDb,int nOp,va_list ap)
 		int max_page = va_arg(ap,int);
 		/* Maximum number of page to cache (Simple hint). */
 		rc = unqlitePagerSetCachesize(pDb->sDB.pPager,max_page);
+		break;
+										}
+	case UNQLITE_CONFIG_JOURNAL_SIZE_LIMIT: {
+		unqlite_int64 nMaxByte = va_arg(ap,unqlite_int64);
+		/* Maximum size in bytes of the rollback journal (0 means unlimited) */
+		rc = unqlitePagerSetJournalLimit(pDb->sDB.pPager,(sxi64)nMaxByte);
 		break;
 										}
 	case UNQLITE_CONFIG_ERR_LOG: {
@@ -55458,6 +55466,7 @@ struct Pager
   sxu32 cksumInit;               /* Quasi-random value added to every checksum */
   sxu32 iOpenFlags;              /* Flag passed to unqlite_open() after processing */
   sxi64 iJournalOfft;            /* Journal offset we are reading from */
+  sxi64 iJournalLimit;           /* Rollback journal size budget in bytes (0 = unlimited) */
   int (*xBusyHandler)(void *);   /* Busy handler */
   void *pBusyHandlerArg;         /* First arg to xBusyHandler() */
   void (*xPageUnpin)(void *);    /* Page Unpin callback */
@@ -55489,6 +55498,7 @@ struct Pager
 /* Control flags */
 #define PAGER_CTRL_COMMIT_ERR   0x001 /* Commit error */
 #define PAGER_CTRL_DIRTY_COMMIT 0x002 /* Dirty commit has been applied */ 
+#define PAGER_CTRL_JOURNAL_LIMIT 0x004 /* Rollback journal size budget exceeded */
 /*
 ** Read a 32-bit integer from the given file descriptor. 
 ** All values are stored on disk as big-endian.
@@ -56945,6 +56955,15 @@ static int page_write(Pager *pPager,Page *pPage)
 				unqliteGenError(pPager->pDb,"Journal record limit reached, commit your changes");
 				return UNQLITE_LIMIT;
 			}
+			if( pPager->iJournalLimit > 0 &&
+				pPager->iJournalOfft + (sxi64)(8 /* page num */ + pPager->iPageSize + 4 /* cksum */) > pPager->iJournalLimit ){
+				/* Rollback journal budget exhausted: reject the write and poison
+				 * the transaction so it cannot be committed successfully.
+				 */
+				pPager->iFlags |= PAGER_CTRL_JOURNAL_LIMIT;
+				unqliteGenErrorFormat(pPager->pDb,"Rollback journal size limit (%qd bytes) reached, rollback your transaction",pPager->iJournalLimit);
+				return UNQLITE_LIMIT;
+			}
 			/* Write the page number */
 			rc = WriteInt64(pPager->pjfd,pPage->pgno,pPager->iJournalOfft);
 			if( rc != UNQLITE_OK ){ return rc; }
@@ -57090,6 +57109,14 @@ static int pager_commit_phase1(Pager *pPager)
 		/* Read-Only DB */
 		unqliteGenError(pPager->pDb,"Read-Only database");
 		return UNQLITE_READ_ONLY;
+	}
+	if( pPager->iFlags & PAGER_CTRL_JOURNAL_LIMIT ){
+		/* The rollback journal budget was exceeded during this transaction.
+		 * Refuse to commit so the caller can rollback to the last
+		 * committed state.
+		 */
+		unqliteGenError(pPager->pDb,"Journal size limit reached, commit aborted, please rollback your transaction");
+		return UNQLITE_LIMIT;
 	}
 	/* Finalize the journal file */
 	rc = unqliteFinalizeJournal(pPager,&get_excl,1);
@@ -57246,7 +57273,7 @@ static int pager_reset_state(Pager *pPager,int bResetKvEngine)
 	const unqlite_kv_io *pIo;
 	int rc;
 	/* Remove stale flags */
-	pPager->iFlags &= ~(PAGER_CTRL_COMMIT_ERR|PAGER_CTRL_DIRTY_COMMIT);
+	pPager->iFlags &= ~(PAGER_CTRL_COMMIT_ERR|PAGER_CTRL_DIRTY_COMMIT|PAGER_CTRL_JOURNAL_LIMIT);
 	pPager->iJournalOfft = 0;
 	pPager->nRec = 0;
 	/* Database original size */
@@ -57792,6 +57819,24 @@ UNQLITE_PRIVATE int unqlitePagerSetCachesize(Pager *pPager,int mxPage)
 		return UNQLITE_INVALID;
 	}
 	pPager->nCacheMax = mxPage;
+	return UNQLITE_OK;
+}
+/*
+ * Set a limit in bytes on the size of the rollback journal (i.e. the
+ * total amount of page pre-images a single write transaction may spill
+ * to disk). A value of zero means no limit (the default).
+ *
+ * Once a write transaction exceeds this budget, the offending write
+ * fails with UNQLITE_LIMIT and any subsequent commit attempt is
+ * rejected so the transaction can only be rolled back, restoring the
+ * last committed state.
+ */
+UNQLITE_PRIVATE int unqlitePagerSetJournalLimit(Pager *pPager,sxi64 nMaxByte)
+{
+	if( nMaxByte < 0 ){
+		return UNQLITE_INVALID;
+	}
+	pPager->iJournalLimit = nMaxByte;
 	return UNQLITE_OK;
 }
 /*

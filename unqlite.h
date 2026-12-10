@@ -389,6 +389,7 @@ typedef sxi64 unqlite_int64;
 #define UNQLITE_CONFIG_KV_ENGINE           4  /* ONE ARGUMENT: const char *zKvName */
 #define UNQLITE_CONFIG_DISABLE_AUTO_COMMIT 5  /* NO ARGUMENTS */
 #define UNQLITE_CONFIG_GET_KV_NAME         6  /* ONE ARGUMENT: const char **pzPtr */
+#define UNQLITE_CONFIG_JOURNAL_SIZE_LIMIT  7  /* ONE ARGUMENT: unqlite_int64 nMaxByte */
 /*
  * UnQLite/Jx9 Virtual Machine Configuration Commands.
  *
